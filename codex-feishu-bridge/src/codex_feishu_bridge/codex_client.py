@@ -50,12 +50,16 @@ class CodexAppServer:
         env: dict[str, str] | None = None,
         request_timeout: float = 60.0,
         stream_limit_bytes: int = DEFAULT_STREAM_LIMIT_BYTES,
+        inherit_environment: bool = True,
+        log_stderr: bool = True,
     ) -> None:
         self.codex_bin = codex_bin
         self.cwd = cwd
         self.env = env
         self.request_timeout = request_timeout
         self.stream_limit_bytes = stream_limit_bytes
+        self.inherit_environment = inherit_environment
+        self.log_stderr = log_stderr
         self.process: asyncio.subprocess.Process | None = None
         self._next_id = 1
         self._pending: dict[str, tuple[str, asyncio.Future[Message]]] = {}
@@ -99,7 +103,7 @@ class CodexAppServer:
     async def start(self) -> None:
         if self.process and self.process.returncode is None:
             return
-        proc_env = os.environ.copy()
+        proc_env = os.environ.copy() if self.inherit_environment else {}
         if self.env:
             proc_env.update(self.env)
         self.process = await asyncio.create_subprocess_exec(
@@ -577,7 +581,7 @@ class CodexAppServer:
         try:
             while line := await process.stderr.readline():
                 text = line.decode(errors="replace").rstrip()
-                if text:
+                if text and self.log_stderr:
                     LOG.warning("codex app-server: %s", redact_log(text))
         except asyncio.CancelledError:
             raise

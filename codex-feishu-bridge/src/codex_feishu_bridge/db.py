@@ -1052,6 +1052,53 @@ class BridgeDB:
             )
             self._conn.commit()
 
+    def claim_weekly_fallback(
+        self, job: TurnJob, message: IncomingMessage, context: dict, reset_at: int, cap: int
+    ) -> bool:
+        now = int(time.time())
+        if not now < reset_at <= now + 7 * 86400:
+            return False
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            key = f"weekly-fallback:starts:{reset_at}"
+            row = self._conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            count = int(row[0]) if row else 0
+            if count >= cap or self._conn.execute(
+                """SELECT 1 FROM turn_jobs WHERE message_id=?
+                   UNION ALL SELECT 1 FROM group_questions WHERE message_id=?""",
+                (job.message_id, job.message_id),
+            ).fetchone():
+                return False
+            claimed = self._conn.execute(
+                """UPDATE inbox_messages SET state='done', lease_owner=NULL, lease_until=NULL,
+                   last_error=NULL, updated_at=? WHERE message_id=?
+                   AND chat_id=? AND app_role=? AND state IN ('queued', 'processing')""",
+                (now, job.message_id, job.chat_id, job.app_role),
+            )
+            if not claimed.rowcount:
+                return False
+            self._conn.execute(
+                """INSERT INTO settings(key, value, updated_at) VALUES(?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                (key, str(count + 1), now),
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO processed_messages(message_id, received_at) VALUES(?, ?)",
+                (job.message_id, now),
+            )
+            self._conn.execute(
+                "INSERT INTO group_questions VALUES(?,?,?,?,?,NULL)",
+                (job.message_id, job.chat_id, job.app_role, message.create_time_ms,
+                 json.dumps(context, ensure_ascii=False)),
+            )
+            self._conn.execute(
+                """INSERT INTO turn_jobs(message_id, thread_id, turn_id, app_role, chat_id,
+                   progress_message_id, state, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (job.message_id, job.thread_id, job.turn_id, job.app_role, job.chat_id,
+                 job.progress_message_id, job.state, now, now),
+            )
+            return True
+
     def set_turn_job_state(self, turn_id: str, state: str) -> None:
         with self._lock:
             self._conn.execute(
@@ -1113,13 +1160,15 @@ class BridgeDB:
                                          (message_id,chat,role)).fetchone()
             return json.loads(row[0]) if row else None
 
-    def claude_terminal(self, message_id: str, terminal: dict | None = None) -> dict | None:
+    def group_terminal(self, message_id: str, terminal: dict | None = None) -> dict | None:
         with self._lock, self._conn:
             if terminal is not None:
                 self._conn.execute("UPDATE group_questions SET terminal_json=COALESCE(terminal_json,?) WHERE message_id=?",
                                    (json.dumps(terminal,ensure_ascii=False),message_id))
             row = self._conn.execute("SELECT terminal_json FROM group_questions WHERE message_id=?", (message_id,)).fetchone()
             return json.loads(row[0]) if row and row[0] else None
+
+    claude_terminal = group_terminal
 
     def remember_model_card(self, card_id, message, scope, page):
         with self._lock, self._conn:

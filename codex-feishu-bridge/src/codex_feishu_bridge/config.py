@@ -50,6 +50,17 @@ class DailyStatsConfig:
     quota_enabled: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class WeeklyFallbackConfig:
+    enabled: bool = False
+    chat_ids: tuple[str, ...] = ()
+    max_turns_per_week: int = 3
+    all_chats: bool = False
+
+    def allows_chat(self, chat_id: str) -> bool:
+        return self.enabled and (self.all_chats or chat_id in self.chat_ids)
+
+
 @dataclass(slots=True)
 class BridgeConfig:
     config_path: Path
@@ -99,6 +110,7 @@ class BridgeConfig:
     max_upload_bytes: int = 30 * 1024 * 1024
     feishu: FeishuConfig = field(default_factory=FeishuConfig)
     daily_stats: DailyStatsConfig = field(default_factory=DailyStatsConfig)
+    weekly_fallback: WeeklyFallbackConfig = field(default_factory=WeeklyFallbackConfig)
     # Additional named groups using the same official Claude Code transport.
     # Runtime secrets are private files, never TOML values or child argv.
     group_definitions: dict = field(default_factory=dict)
@@ -154,6 +166,23 @@ def _validate_config(config: BridgeConfig) -> None:
             raise ValueError("app_secret_env 必须是合法的环境变量名")
 
 
+def _weekly_fallback_config(raw: dict) -> WeeklyFallbackConfig:
+    if not isinstance(raw, dict) or raw.keys() - {"enabled", "chat_ids", "max_turns_per_week", "all_chats"}:
+        raise ValueError("weekly_fallback 包含未知配置项")
+    enabled = raw.get("enabled", False)
+    all_chats = raw.get("all_chats", False)
+    chats = raw.get("chat_ids", [])
+    cap = raw.get("max_turns_per_week", 3)
+    if type(enabled) is not bool or type(all_chats) is not bool or type(cap) is not int or not 1 <= cap <= 50:
+        raise ValueError("weekly_fallback 需明确启用，且每周上限须在 1 到 50 之间")
+    if not isinstance(chats, list) or any(
+        not isinstance(chat, str) or not re.fullmatch(r"oc_[A-Za-z0-9_-]+", chat)
+        for chat in chats
+    ) or (all_chats and chats) or (enabled and not all_chats and not chats):
+        raise ValueError("weekly_fallback 启用时须在全群模式和具体飞书群 ID 间二选一")
+    return WeeklyFallbackConfig(enabled=enabled, chat_ids=tuple(chats), max_turns_per_week=cap, all_chats=all_chats)
+
+
 def load_config(path: str | Path | None = None) -> BridgeConfig:
     config_path = Path(path).expanduser() if path else DEFAULT_CONFIG_DIR / "config.toml"
     raw: dict = {}
@@ -178,6 +207,7 @@ def load_config(path: str | Path | None = None) -> BridgeConfig:
         admin_scratch_dir=_path(bridge.get("admin_scratch_dir"), state_dir / "admin-scratch"),
         managed_workspaces_dir=managed_workspaces_dir,
         codex_bin=str(bridge.get("codex_bin", "codex")),
+        weekly_fallback=_weekly_fallback_config(raw.get("weekly_fallback", {})),
         group_definitions=raw.get("model_groups", {}),
         show_workspace_path=bool(bridge.get("show_workspace_path", False)),
         random_model=bridge.get("random_model") or None,

@@ -51,6 +51,7 @@ from .model_profiles import (
 from .privacy import log_ref as _log_ref
 from .privacy import redact_log
 from .visual_proxy import build_codex_hook_config
+from .weekly_fallback import LABEL as BACKUP_LABEL, PREFIX as BACKUP_PREFIX, WeeklyFallbackService
 
 LOG = logging.getLogger(__name__)
 SUPPORTED_SETTINGS_CLI_VERSION = "0.160.0"
@@ -88,7 +89,7 @@ def generate_pairing_code(db: BridgeDB, ttl_seconds: int) -> tuple[str, int]:
     return code, expires_at
 
 
-class BridgeService(ModelPickerService, GroupService):
+class BridgeService(ModelPickerService, GroupService, WeeklyFallbackService):
     def __init__(
         self,
         config: BridgeConfig,
@@ -101,6 +102,7 @@ class BridgeService(ModelPickerService, GroupService):
         self.codex = codex
         self.gateway = gateway
         self._init_groups()
+        self._init_weekly_fallback()
         self._account_quota = AccountQuotaStatus(
             lambda: self.codex.read_rate_limits(), timezone_name=config.daily_stats.timezone
         )
@@ -616,6 +618,7 @@ class BridgeService(ModelPickerService, GroupService):
             if self._stop.is_set():
                 return
             self._codex_online = False
+            self._weekly_quota.invalidate()
             await self._notify_admin(
                 "⚠️ Codex App Server 连接意外关闭，桥接器正在本机自动重启并核对活动任务。"
             )
@@ -633,7 +636,7 @@ class BridgeService(ModelPickerService, GroupService):
             if self._stop.is_set():
                 return
             for active in list(self._active_by_turn.values()):
-                if active.turn_id.startswith("cc:"):
+                if active.turn_id.startswith(("cc:", BACKUP_PREFIX)):
                     continue
                 try:
                     turn = await self._find_turn_summary(active.thread_id, active.turn_id)
@@ -650,6 +653,9 @@ class BridgeService(ModelPickerService, GroupService):
 
     async def _recover_turn_jobs(self, *, startup: bool = False) -> None:
         for job in self.db.list_recoverable_turn_jobs():
+            if job.turn_id.startswith(BACKUP_PREFIX):
+                await self._recover_weekly_fallback(job)
+                continue
             if job.turn_id.startswith("cc:"):
                 await self._recover_claude(job)
                 continue
@@ -808,7 +814,7 @@ class BridgeService(ModelPickerService, GroupService):
         """Recover a terminal event lost while the App Server stayed connected."""
 
         turn_id = active.turn_id
-        if turn_id.startswith("cc:") or turn_id in self._consult_tasks:
+        if turn_id.startswith(("cc:", BACKUP_PREFIX)) or turn_id in self._consult_tasks:
             return
         if turn_id in self._auditing_turns:
             return
@@ -1776,6 +1782,15 @@ class BridgeService(ModelPickerService, GroupService):
         thread_id: str | None,
     ) -> None:
         message = item.message
+        if active and active.turn_id.startswith(BACKUP_PREFIX):
+            self.db.complete_incoming(message.message_id)
+            await self.gateway.send_text(
+                message.app_role, message.chat_id,
+                "当前任务使用 4Router 备用渠道，不支持中途追加。请直接发新消息，它会进入原群队列。",
+                idempotency_key=f"append-backup:{message.message_id}",
+                reply_to_message_id=message.message_id,
+            )
+            return
         if not active:
             self._clear_append_target(message.app_role, message.chat_id)
             self.db.complete_incoming(message.message_id)
@@ -2656,6 +2671,10 @@ class BridgeService(ModelPickerService, GroupService):
         queue_on_terminal: bool = True,
     ) -> bool:
         message = item.message
+        if active.turn_id.startswith(BACKUP_PREFIX):
+            if queue_on_terminal and (binding := self.db.get_binding_by_chat(message.chat_id)):
+                await self._queue_thread_message(item, binding)
+            return False
         if active.turn_id.startswith("cc:"):
             inputs = await self.artifacts.prepare_inputs(message)
             orig = self.db.turn_job_message_id(active.turn_id)
@@ -2836,6 +2855,8 @@ class BridgeService(ModelPickerService, GroupService):
             return
         try:
             runtime = self._runtime_settings(thread_id)
+            if await self._try_weekly_fallback(thread_id, job, runtime):
+                return
             selected = self._question_model(job, thread_id, runtime)
             inputs = await self.artifacts.prepare_inputs(message)
             _, inputs = self._question_inputs(job, thread_id, inputs, selected=selected)
@@ -3365,7 +3386,7 @@ class BridgeService(ModelPickerService, GroupService):
                 try:
                     patched = await self._patch_active_progress(
                         active,
-                        progress_card(("Claude" if active.turn_id.startswith("cc:") else "Codex")+" 执行中", rendered),
+                        progress_card(self._execution_label(active.turn_id) + " 执行中", rendered),
                         terminal=False,
                     )
                     if patched:
@@ -3460,6 +3481,8 @@ class BridgeService(ModelPickerService, GroupService):
 
     async def _on_codex_notification(self, message: dict[str, Any]) -> None:
         method = str(message.get("method") or "")
+        if method in {"account/updated", "account/rateLimits/updated"}:
+            self._weekly_quota.invalidate()
         if method == "account/updated":
             self._account_quota.invalidate()
             return
@@ -3657,6 +3680,12 @@ class BridgeService(ModelPickerService, GroupService):
         elif method == "turn/completed":
             await self._notification_final(active, turn_raw)
 
+    @staticmethod
+    def _execution_label(turn_id: str) -> str:
+        if turn_id.startswith(BACKUP_PREFIX):
+            return BACKUP_LABEL
+        return "Claude" if turn_id.startswith("cc:") else "Codex"
+
     async def _notification_final(self, active: ActiveTurn, turn: dict[str, Any]) -> None:
         _, final = extract_agent_messages(turn)
         value = final[-1] if final else active.final_text
@@ -3679,7 +3708,7 @@ class BridgeService(ModelPickerService, GroupService):
             elif not active.final_text and commentary:
                 active.final_text = commentary[-1]
             status = str(turn.get("status") or "completed")
-            label = "Claude" if active.turn_id.startswith("cc:") else "Codex"
+            label = self._execution_label(active.turn_id)
             if not active.final_text:
                 error = turn.get("error") or {}
                 active.final_text = f"{label} 执行状态：{status}。" + (
@@ -3733,7 +3762,7 @@ class BridgeService(ModelPickerService, GroupService):
                 for path in self.artifacts.outgoing_paths(active.final_text)
                 if not delegated and path not in generated_paths
             ]
-            if label == "Claude":
+            if label != "Codex":
                 mid = self.db.turn_job_message_id(active.turn_id) or ""
                 owned = self.config.outbox_dir / hashlib.sha256(mid.encode()).hexdigest()[:20]
                 automatic_paths = [p for p in automatic_paths if p.resolve().is_relative_to(owned.resolve())]
@@ -3747,7 +3776,7 @@ class BridgeService(ModelPickerService, GroupService):
                 artifact_paths=[*generated_paths, *automatic_paths],
             )
             self.db.set_turn_job_state(active.turn_id, "completed")
-            if label != "Claude" and (
+            if label == "Codex" and (
                 active.app_role == "admin"
                 or self.db.get_setting(f"exclude_thread:{active.thread_id}", "") == "1"
             ):

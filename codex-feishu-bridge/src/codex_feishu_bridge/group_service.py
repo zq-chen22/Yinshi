@@ -78,7 +78,7 @@ class GroupService:
             model, effort = profile.model, profile.effort
         return group, level, model, effort
 
-    def _question_inputs(self, job, scope, inputs, *, selected=None):
+    def _question_context(self, job, scope, inputs, *, selected=None):
         m = job.inbox.message
         group, level, model, effort = selected or self._question_model(
             job, scope, self._runtime_settings(scope)
@@ -100,26 +100,28 @@ class GroupService:
             if owned
             else ""
         )
+        return dict(
+            nonce=secrets.token_hex(12),
+            group=group,
+            level=level,
+            model=model,
+            effort=effort,
+            temporary=not bool(job.binding),
+            text=m.source_text if m.source_text is not None else m.text,
+            parent=m.parent_id,
+            cwd=str(cwd),
+            log=str(log),
+            images=[i["path"] for i in inputs if i["type"] == "localImage"],
+            files=[
+                str(a.local_path)
+                for a in m.attachments
+                if a.kind != "image" and a.local_path
+            ],
+        )
+
+    def _question_inputs(self, job, scope, inputs, *, selected=None):
         ctx = self.db.save_question(
-            m,
-            dict(
-                nonce=secrets.token_hex(12),
-                group=group,
-                level=level,
-                model=model,
-                effort=effort,
-                temporary=not bool(job.binding),
-                text=m.source_text if m.source_text is not None else m.text,
-                parent=m.parent_id,
-                cwd=str(cwd),
-                log=str(log),
-                images=[i["path"] for i in inputs if i["type"] == "localImage"],
-                files=[
-                    str(a.local_path)
-                    for a in m.attachments
-                    if a.kind != "image" and a.local_path
-                ],
-            ),
+            job.inbox.message, self._question_context(job, scope, inputs, selected=selected)
         )
         # Keep protocol rules after the delivery constraint, outside the stored
         # source question (including for daily-length accounting and consultations).
@@ -252,6 +254,11 @@ class GroupService:
         if consult:
             consult.cancel()
             return
+        if active.turn_id.startswith("api:"):
+            run = self._backup_runs.get(active.turn_id)
+            if run:
+                run.stopped.set()
+            return
         if active.turn_id.startswith("cc:"):
             control = self.claude.running.get(active.turn_id)
             if control:
@@ -286,10 +293,11 @@ class GroupService:
         )
         if not ctx:
             return False
-        plan = action(active.final_text, ctx) if status == "completed" else None
+        backup = active.turn_id.startswith("api:")
+        plan = action(active.final_text, ctx) if status == "completed" and not backup else None
         if plan is None:
             warning = self._journal(
-                ctx, mid, ctx["group"], ctx["model"], active.final_text
+                ctx, mid, "codex-api" if backup else ctx["group"], ctx["model"], active.final_text
             )
             if warning:
                 active.final_text += "\n\n" + warning
