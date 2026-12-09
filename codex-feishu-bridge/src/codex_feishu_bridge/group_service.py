@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -15,7 +16,10 @@ import time
 import uuid
 from pathlib import Path
 
-from .claude_runner import ClaudeBackend, ClaudeError, content_blocks
+from .api_quota import ApiQuotaStatus
+from .agy_runner import AntigravityBackend
+from .claude_runner import ClaudeBackend, ClaudeError, content_blocks, load_key
+from .gemini_runner import GEMINI_EFFORTS, GEMINI_PREFIX, GeminiBackend
 from .groups import (
     FORMULA_RULE,
     SECRET,
@@ -30,10 +34,33 @@ from .models import ActiveTurn, TurnJob
 from .privacy import redact_log
 
 
+def gemini_consult_authorized(question):
+    request = question.splitlines()[0].strip() if question.strip() else ""
+    if re.search(r"(?i)不要|不许|禁止|无需|不让|不使用|排除|不包含|不包括|不发|别让|别用", request):
+        return False
+    return bool(re.match(
+        r"(?i)(?:请\s*)?(?:(?:让|用|调用|请|交给|指定)\s*)?"
+        r"(?:b\s*组|gemini|三个模型组|三组|全部模型组|所有模型组)"
+        r"\s*(?:独立|分别|一起|共同|都|也|并行|同时|参与|进行|做|来|帮我|给我|直接|：|:|，|,|\s)*"
+        r"(?:回答|答复|作答|交叉验证|交叉印证|复核|代答|验证)",
+        request,
+    ))
+
+
 class GroupService:
     def _init_groups(self):
-        self.groups = registry(self.config.group_definitions)
+        self.groups = registry(self.config.group_definitions, gemini_enabled=self.config.gemini.enabled)
         self.claude = ClaudeBackend(self.config)
+        self.gemini = (
+            AntigravityBackend(self.config)
+            if self.config.gemini.tool_protocol == "agy"
+            else GeminiBackend(self.config)
+        )
+        tz = self.config.daily_stats.timezone
+        self._api_quota = {
+            "c": ApiQuotaStatus("https://4router.net", lambda: load_key(self.claude.key_path), tz),
+            "b": ApiQuotaStatus(self.gemini.origin, lambda: self.gemini.token(), tz),
+        }
         self._codex_online = True
         self._consult_tasks = {}
         self._picker_cache = {}
@@ -45,16 +72,30 @@ class GroupService:
     def _group_level(self, scope):
         return self.db.get_setting(f"runtime:{scope}:group_level", "default")
 
+    def _group_backend(self, group):
+        return self.gemini if group == "b" else self.claude
+
+    def _backend_for_turn(self, turn_id):
+        return self.gemini if turn_id.startswith(GEMINI_PREFIX) else self.claude
+
     def _claude_profile(self, scope):
         group = self._group(scope)
+        if group not in self.groups:
+            raise ValueError(f"{group.upper()} 组未启用；未自动回到 Codex")
         base = self.groups[group][self._group_level(scope)]
         model = self.db.get_setting(f"runtime:{scope}:group_model", "")
+        if group == "b":
+            effort = self.db.get_setting(f"runtime:{scope}:group_effort", "") or base.effort
+            model = model or base.model
+            if effort not in GEMINI_EFFORTS.get(model, ()):
+                raise ValueError("B 组型号与思考档不匹配；请重新选择档位")
+            return ModelProfile(model, effort)
         return ModelProfile(model, "") if model and group == "c" else base
 
     def _group_description(self, scope):
         group = self._group(scope)
         if group not in self.groups:
-            return "Codex"
+            return "Codex" if group == "codex" else f"{group.upper()} 组未启用"
         preset = self._claude_profile(scope)
         return f"{group.upper()}组 · {preset.model} / {preset.effort or '模型默认'}"
 
@@ -142,11 +183,16 @@ class GroupService:
         group, level = ctx["group"], ctx["level"]
         if group not in self.groups:
             raise ValueError("模型组已改变，请重试")
-        session_key = f"claude-session:{group}:{scope}"
+        backend = self._group_backend(group)
+        gemini = group == "b"
+        engine = "Gemini" if gemini else "Claude"
+        backend_name = "agy" if gemini and isinstance(backend, AntigravityBackend) else engine.lower()
+        session_key = f"{backend_name}-session:{group}:{scope}"
         previous = self.db.get_setting(session_key, "") if job.binding else ""
         session = previous or str(uuid.uuid4())
-        turn_id = "cc:" + hashlib.sha256(m.message_id.encode()).hexdigest()[:32]
-        thread = job.binding.thread_id if job.binding else "cc-dm:" + turn_id[3:]
+        prefix = GEMINI_PREFIX if gemini else "cc:"
+        turn_id = prefix + hashlib.sha256(m.message_id.encode()).hexdigest()[:32]
+        thread = job.binding.thread_id if job.binding else f"{prefix[:-1]}-dm:" + turn_id[len(prefix):]
         if not self.db.mark_incoming_dispatching(m.message_id):
             return
         self.db.upsert_turn_job(
@@ -180,13 +226,15 @@ class GroupService:
 
         def on_session(s):
             if s != session:
-                raise ClaudeError("Claude 会话标识不符，拒绝合并历史")
+                raise ClaudeError(f"{engine} 会话标识不符，拒绝合并历史")
             if job.binding:
                 self.db.set_setting(session_key, s)
 
         full = (
             rt.sandbox == "danger-full-access"
             and rt.approval_policy == "never"
+            and (not gemini or self.config.allow_remote_full_access)
+            and bool(self._owner(m.app_role))
             and m.sender_open_id == self._owner(m.app_role)
         )
         profile = (
@@ -200,7 +248,7 @@ class GroupService:
         )
         try:
             blocks = content_blocks(inputs, self.config.visual_proxy_dir)
-            result = await self.claude.run(
+            result = await backend.run(
                 turn_id,
                 ModelProfile(
                     ctx["model"], ctx.get("effort", self.groups[group][level].effort)
@@ -219,7 +267,7 @@ class GroupService:
             status = "completed"
         except (ClaudeError, OSError, ValueError, RuntimeError) as exc:
             status = "interrupted" if "按要求停止" in str(exc) else "failed"
-            result = "Claude：" + redact_log(exc)
+            result = engine + "：" + redact_log(exc)
         terminal = self.db.claude_terminal(
             m.message_id, {"status": status, "text": result}
         )
@@ -231,8 +279,9 @@ class GroupService:
     async def _recover_claude(self, job):
         if job.turn_id in self._active_by_turn or job.turn_id in self._completed_turns:
             return
+        engine = self._execution_label(job.turn_id)
         terminal = self.db.claude_terminal(job.message_id) or {
-            "text": "桥在 Claude 执行过程中退出；结果未确认，为避免重复操作未重放。下一条消息可继续原会话。",
+            "text": f"桥在 {engine} 执行过程中退出；结果未确认，为避免重复操作未重放。下一条消息可继续原会话。",
             "status": "interrupted",
         }
         active = ActiveTurn(
@@ -259,8 +308,8 @@ class GroupService:
             if run:
                 run.stopped.set()
             return
-        if active.turn_id.startswith("cc:"):
-            control = self.claude.running.get(active.turn_id)
+        if active.turn_id.startswith(("cc:", GEMINI_PREFIX)):
+            control = self._backend_for_turn(active.turn_id).running.get(active.turn_id)
             if control:
                 control.stop()
             return
@@ -333,6 +382,10 @@ class GroupService:
             if target == "others"
             else [target]
         )
+        if "b" in targets and (not gemini_consult_authorized(ctx["text"]) or not self.gemini.available()):
+            if target == "b":
+                raise ValueError("B 组未就绪或用户本轮未明确授权 B 组外发，未提交 Gemini")
+            targets = [candidate for candidate in targets if candidate != "b"]
 
         async def ask(g):
             fresh, old = self.db.claim_consult(mid, g)
@@ -418,7 +471,7 @@ class GroupService:
             if group == "codex":
                 return await blind_codex(self.config.codex_bin, preset, inputs, cwd)
             blocks = content_blocks(inputs, self.config.visual_proxy_dir) + documents
-            return await self.claude.run(
+            return await self._group_backend(group).run(
                 turn + ":" + group,
                 preset,
                 blocks,

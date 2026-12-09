@@ -101,3 +101,12 @@ pairing_code_ttl_seconds = 900
 # 只服务于本机的飞书自建应用。
 app_id = ""
 app_secret_env = "FEISHU_CONVERSATION_APP_SECRET" # pragma: allowlist secret
+
+[gemini]
+enabled = false
+base_url = "https://penguinapi.org"
+workspace_tools = false
+tool_protocol = "native"
+agy_bin = ""
+agy_sha256 = ""
+agy_commands = []

@@ -12,6 +12,42 @@ ADMIN_ENV_VAR = "FEISHU_ADMIN_APP_SECRET"
 CONVERSATION_ENV_VAR = "FEISHU_CONVERSATION_APP_SECRET"
 
 
+@dataclass(frozen=True, slots=True)
+class GeminiConfig:
+    enabled: bool = False
+    base_url: str = "https://penguinapi.org"
+    workspace_tools: bool = False
+    tool_protocol: str = "native"
+    agy_bin: str = ""
+    agy_sha256: str = ""
+    agy_commands: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if (
+            type(self.enabled) is not bool
+            or type(self.workspace_tools) is not bool
+            or (self.workspace_tools and not self.enabled)
+            or self.tool_protocol not in ("native", "structured", "agy")
+            or not isinstance(self.base_url, str)
+            or not re.fullmatch(r"https://[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,249}[a-zA-Z0-9])?/?", self.base_url)
+        ):
+            raise ValueError("gemini 需显式启用，base_url 必须是独立的 HTTPS 域名，不带路径或凭据")
+        if self.tool_protocol == "agy" and (
+            not self.workspace_tools or not isinstance(self.agy_bin, str)
+            or not Path(self.agy_bin).is_absolute() or not isinstance(self.agy_sha256, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", self.agy_sha256)
+        ):
+            raise ValueError("agy 模式要求启用工具、固定绝对路径和经过核验的 SHA-256")
+        if (
+            not isinstance(self.agy_commands, (tuple, list)) or len(self.agy_commands) > 32
+            or any(not isinstance(command, str) or not command.strip() or len(command) > 512
+                   or any(symbol in command for symbol in ("\n", "\r", "\x00"))
+                   for command in self.agy_commands)
+        ):
+            raise ValueError("agy_commands 必须为本机明确批准的命令列表")
+        object.__setattr__(self, "agy_commands", tuple(self.agy_commands))
+
+
 @dataclass(slots=True)
 class FeishuAppConfig:
     app_id: str = ""
@@ -111,6 +147,7 @@ class BridgeConfig:
     feishu: FeishuConfig = field(default_factory=FeishuConfig)
     daily_stats: DailyStatsConfig = field(default_factory=DailyStatsConfig)
     weekly_fallback: WeeklyFallbackConfig = field(default_factory=WeeklyFallbackConfig)
+    gemini: GeminiConfig = field(default_factory=GeminiConfig)
     # Additional named groups using the same official Claude Code transport.
     # Runtime secrets are private files, never TOML values or child argv.
     group_definitions: dict = field(default_factory=dict)
@@ -193,6 +230,9 @@ def load_config(path: str | Path | None = None) -> BridgeConfig:
     bridge = raw.get("bridge", {})
     feishu = raw.get("feishu", {})
     daily_stats = raw.get("daily_stats", {})
+    gemini = raw.get("gemini", {})
+    if not isinstance(gemini, dict) or set(gemini) - {"enabled", "base_url", "workspace_tools", "tool_protocol", "agy_bin", "agy_sha256", "agy_commands"}:
+        raise ValueError("不支持的 Gemini 配置字段；密钥不写入 TOML")
     admin = feishu.get("admin", {})
     conversation = feishu.get("conversation", {})
     state_dir = _path(bridge.get("state_dir"), DEFAULT_STATE_DIR)
@@ -208,6 +248,7 @@ def load_config(path: str | Path | None = None) -> BridgeConfig:
         managed_workspaces_dir=managed_workspaces_dir,
         codex_bin=str(bridge.get("codex_bin", "codex")),
         weekly_fallback=_weekly_fallback_config(raw.get("weekly_fallback", {})),
+        gemini=GeminiConfig(**gemini),
         group_definitions=raw.get("model_groups", {}),
         show_workspace_path=bool(bridge.get("show_workspace_path", False)),
         random_model=bridge.get("random_model") or None,
