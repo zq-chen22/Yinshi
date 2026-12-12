@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+from .gemini_runner import GEMINI_EFFORTS
 from .model_menu import Choice, GROUP, ID, group_style, label, model_card
 from .model_profiles import load_profiles, profile_for_scope
 
@@ -15,8 +16,8 @@ class ModelPickerService:
             not self._codex_online or self._runtime_compatibility_error
         ):
             return [], "Codex 兼容门禁或连接未就绪，可选其他组。"
-        if name == "c" and not self.claude.available():
-            return [], "C 组未配置。"
+        if name != "codex" and (name not in self.groups or not self._group_backend(name).available()):
+            return [], f"{name.upper()} 组未配置。"
         lock = self._picker_locks.setdefault(name, asyncio.Lock())
         async with lock:
             cached = self._picker_cache.get(name)
@@ -26,7 +27,7 @@ class ModelPickerService:
                 fetch = (
                     self.codex.list_models
                     if name == "codex"
-                    else self.claude.list_models
+                    else self._group_backend(name).list_models
                 )
                 rows = await asyncio.wait_for(fetch(), 3.5)
             except Exception:
@@ -36,6 +37,8 @@ class ModelPickerService:
                         "Codex 目录暂不可用。"
                         if name == "codex"
                         else "C 组目录暂不可用，仅显示已配置档位。"
+                        if name == "c"
+                        else f"{name.upper()} 组目录暂不可用。"
                     ),
                     20,
                 )
@@ -48,13 +51,17 @@ class ModelPickerService:
         group = self._group(scope)
         if group in self.groups:
             return group, self._claude_profile(scope).model
+        if group != "codex":
+            return group, ""
         return "codex", self._runtime_settings(scope).model or ""
 
     async def _picker_view(self, scope, binding, page):
-        (native, note1), (other, note2) = await asyncio.gather(
-            self._picker_source("codex"), self._picker_source("c")
-        )
-        notes = [v for v in (note1, note2) if v]
+        sources = ["codex", "c", *(["b"] if "b" in self.groups else [])]
+        results = dict(zip(sources, await asyncio.gather(*(self._picker_source(name) for name in sources))))
+        native, _ = results["codex"]
+        other, note2 = results["c"]
+        gemini, _ = results.get("b", ([], ""))
+        notes = [note for _, note in results.values() if note]
         profiles = load_profiles(self.db)
         locked = bool(
             binding and "random" in binding.title.casefold() and "advanced" in profiles
@@ -69,28 +76,35 @@ class ModelPickerService:
             choices.append(Choice("codex", mid, label(mid, m.get("displayName", ""))))
         if locked:
             notes.append("Random：Codex 固定高级档；其他组可自由选择。")
-        if self.claude.available():
-            for group, tiers in self.groups.items():
-                for level, p in tiers.items():
-                    if group == "c" and not note2 and p.model not in other:
-                        continue
-                    choices.append(Choice(group, p.model, label(p.model), level))
-                if group == "c":
-                    known = {p.model for p in tiers.values()}
-                    choices.extend(
-                        Choice(group, m, label(m)) for m in other if m not in known
-                    )
+        for group, tiers in self.groups.items():
+            if not self._group_backend(group).available():
+                continue
+            for level, p in tiers.items():
+                if (group == "c" and not note2 and p.model not in other) or (group == "b" and p.model not in gemini):
+                    continue
+                title = label(p.model)
+                if group == "b":
+                    title += f" · {'默认' if level == 'default' else '高级'} / {p.effort}"
+                choices.append(Choice(group, p.model, title, level))
+            if group == "c":
+                known = {p.model for p in tiers.values()}
+                choices.extend(
+                    Choice(group, m, label(m)) for m in other if m not in known
+                )
         fav = [
             ("codex", profiles[k].model) if k in profiles else ("codex", v)
             for k, v in (("default", "gpt-6.2-sol"), ("advanced", "gpt-6.2-astra"))
         ]
         fav += [("c", self.groups["c"][k].model) for k in ("default", "advanced")]
+        if "b" in self.groups:
+            fav += [("b", self.groups["b"][k].model) for k in ("default", "advanced")]
         fav += [
             ("c", "claude-sonnet-5-5"),
             ("codex", "gpt-6.1-sol"),
             ("c", "claude-haiku-5-5"),
         ]
-        return model_card(choices, fav, self._picker_current(scope), page, notes)
+        return model_card(choices, fav, self._picker_current(scope), page, notes,
+                          hot=7 if any(choice.group == "b" for choice in choices) else 5)
 
     async def _picker_display(self, m, scope, binding, page, *, existing=None):
         card = await self._picker_view(scope, binding, page)
@@ -117,21 +131,25 @@ class ModelPickerService:
         previous = self.db.get_setting(key, "")
         if previous:
             return previous
+        if group == "b" and group not in self.groups:
+            raise ValueError("B 组未启用；未切换。")
         if not ID.fullmatch(model) or (group != "codex" and group not in self.groups):
             raise ValueError("无法识别该模型或组别；未更改设置。")
         group_name = group_style(group)[0]
         notes = []
         if group in self.groups:
-            if not self.claude.available():
-                raise ValueError("此机未配置 Claude 客户端或令牌；未切换。")
+            if not self._group_backend(group).available():
+                raise ValueError(f"{group_name} 未配置本机客户端或令牌；未切换。")
             levels = self.groups[group]
             candidates = [k for k, p in levels.items() if p.model == model]
             directory, note = (
-                await self._picker_source("c") if group == "c" else ([], "")
+                await self._picker_source(group) if group in {"b", "c"} else ([], "")
             )
-            if (group == "c" and not note and model not in directory) or (
+            if group == "b" and (not candidates or model not in directory):
+                raise ValueError((note or "B 组目录未列出该配置型号。") + " 未切换。")
+            if group != "b" and ((group == "c" and not note and model not in directory) or (
                 not candidates and (group != "c" or model not in directory)
-            ):
+            )):
                 raise ValueError("当前组目录没有该型号；未切换。")
             current = (
                 self._group_level(scope) if self._group(scope) == group else "default"
@@ -141,17 +159,18 @@ class ModelPickerService:
                 if candidates
                 else current
             )
-            if requested is not None and requested not in (
-                "default",
+            allowed = GEMINI_EFFORTS[model] if group == "b" else (
                 levels[level].effort if candidates else "",
-            ):
+            )
+            if requested not in (None, "default") and requested not in allowed:
                 raise ValueError(
-                    "这个 Claude 型号不支持通过此菜单指定该强度；未修改设置。"
+                    f"{label(model)} 不支持此强度；未修改设置。"
                 )
             values = {
                 "model_group": group,
                 "group_level": level,
                 "group_model": "" if candidates else model,
+                "group_effort": requested if group == "b" and requested not in (None, "default") else "",
             }
         else:
             models, notice = await self._picker_source("codex")
@@ -274,7 +293,7 @@ class ModelPickerService:
                 if original
                 else None
             )
-            engine = "Claude" if active.turn_id.startswith("cc:") else "Codex"
+            engine = self._execution_label(active.turn_id)
             run = f"正在执行：{engine}" + (
                 f" · {label(ctx['model'])}" if ctx and ctx.get("model") else ""
             )
@@ -284,6 +303,8 @@ class ModelPickerService:
             extra += f"\n桥服务运行中；收件箱：{self.db.inbox_counts()}；发件箱：{self.db.outbox_counts()}；长连接：{self.gateway.receiver_status()}；本月桥内记录的飞书 API：{sum(self.db.api_usage().values())} 次。"
         if group == "codex":
             return (await self._format_runtime_status(scope, binding)) + extra
+        if group not in self.groups:
+            return f"{group.upper()} 组当前未启用；不会自动更换主组。请使用 /model 选择。" + extra
         preset = self._claude_profile(scope)
         rt = self._runtime_settings(scope)
         # Same effective permission decision as Claude execution; a collaborator
@@ -291,6 +312,8 @@ class ModelPickerService:
         full = (
             rt.sandbox == "danger-full-access"
             and rt.approval_policy == "never"
+            and (group != "b" or self.config.allow_remote_full_access)
+            and bool(self._owner(m.app_role))
             and m.sender_open_id == self._owner(m.app_role)
         )
         perm = (
@@ -301,14 +324,50 @@ class ModelPickerService:
             else "只读"
         )
         cwd = binding.cwd if binding else str(self.config.admin_scratch_dir)
+        channel = "Gemini / Penguin" if group == "b" else "Claude / 4Router"
+        if group == "b":
+            perm = (
+                "仅文字、已批准的图片（无本机工具）"
+                if not self.config.gemini.workspace_tools
+                else f"结构化文件工具（{'工作区读写' if full or rt.sandbox == 'workspace-write' else '只读'}；无 Bash、无网络）"
+                if self.config.gemini.tool_protocol == "structured"
+                else (f"Antigravity 工作区读写及 {len(self.config.gemini.agy_commands)} 项本机批准命令"
+                      if full else f"Antigravity：{perm}文件工具")
+                if self.config.gemini.tool_protocol == "agy"
+                else "隔离的工作区 Bash 和读写（无网络、无主机凭据）"
+                if full
+                else f"隔离的{perm}文件工具（无 Bash、无网络）"
+            )
+        quota = await self._bridge_api_quota(group, channel, m)
         return (
             f"{'当前对话' if binding else '私聊临时任务'}状态：\n"
             f"• 主组：{group_style(group)[0]}\n• 模型：{label(preset.model)}（{preset.model}）\n"
-            f"• 推理：{preset.effort or '客户端默认（飞书桥未指定）'}\n• Fast：不适用（Claude 渠道）\n• 权限：{perm}\n"
+            f"• 档位：{'高级' if self._group_level(scope) == 'advanced' else '默认'}\n"
+            f"• 推理：{preset.effort or '客户端默认（飞书桥未指定）'}\n• Fast：不适用（{channel}）\n• 权限：{perm}\n"
             + (f"• 工作目录：{cwd}\n" if self.config.show_workspace_path else "")
-            + "• 额度：使用 Claude 渠道，不消耗 Codex 额度。"
+            + quota
             + extra
         )
+
+    async def _bridge_api_quota(self, group, channel, m):
+        if not self._owner(m.app_role) or m.sender_open_id != self._owner(m.app_role):
+            return "API 额度：只向本桥管理员私聊展示。"
+        source = self._api_quota["b" if group == "b" else "c"]
+        if m.chat_type == "p2p":
+            return await source.render()
+        private = self.db.get_setting(f"owner_chat_id:{m.app_role}", "")
+        if not private or private == m.chat_id:
+            return "API 额度：请先私聊已配对机器人一次，再在本群发送 /status。"
+        try:
+            receipt = await self.gateway.send_text(
+                m.app_role, private, f"{channel}\n" + await source.render(),
+                idempotency_key=f"quota-private:{m.message_id}",
+            )
+        except Exception:
+            return "API 额度：暂无法私聊投递，未在群内披露。"
+        if not receipt:
+            return "API 额度：未取得私聊投递回执，未在群内披露。"
+        return "API 额度：已收到管理员私聊投递回执，数值不在群内披露。"
 
     async def _try_bridge_menu(self, item):
         m = item.message
@@ -388,7 +447,7 @@ class ModelPickerService:
             elif len(words) in (2, 3):
                 token = words[1]
                 group, sep, model = token.partition(":")
-                if not sep or group.casefold() not in {"codex", *self.groups}:
+                if not sep or group.casefold() not in {"codex", "b", *self.groups}:
                     model = token
                     found = [
                         g
@@ -400,6 +459,8 @@ class ModelPickerService:
                         if len(found) == 1
                         else "c"
                         if model.startswith("claude-")
+                        else "b"
+                        if model.startswith("gemini-")
                         else "codex"
                     )
                 reply = await self._picker_pick(

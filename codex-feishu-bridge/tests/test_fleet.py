@@ -175,3 +175,14 @@ def test_failed_activation_rolls_back_settings_without_losing_new_messages(tmp_p
     with sqlite3.connect(db.path) as c:
         assert c.execute("SELECT COUNT(*) FROM outbox_messages WHERE outbox_key='new-message'").fetchone()[0] == 1
     db.close()
+
+
+def test_sqlite_home_is_only_added_to_release_specific_units(tmp_path, monkeypatch):
+    from codex_feishu_bridge import fleet
+    monkeypatch.setattr(fleet, "STATE", tmp_path)
+    root = tmp_path / "release"
+    sqlite_home = tmp_path / "runtime-sqlite" / "0.177.3"
+    assert "CODEX_SQLITE_HOME" not in fleet.bridge_dropin(root)
+    assert f'Environment="CODEX_SQLITE_HOME={sqlite_home}"' in fleet.bridge_dropin(root, sqlite_home=sqlite_home)
+    with pytest.raises(ValueError, match="private"):
+        fleet.bridge_dropin(root, sqlite_home=tmp_path.parent / "external")

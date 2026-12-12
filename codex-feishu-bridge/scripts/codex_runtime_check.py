@@ -127,6 +127,168 @@ async def host_probe(host: Path, environment: dict[str, str]) -> None:
                 await process.wait()
 
 
+def _varint(value: int) -> bytes:
+    digits = bytearray()
+    while value >= 128:
+        digits.append((value & 127) | 128)
+        value >>= 7
+    return bytes(digits) + bytes((value,))
+
+
+def _proto(*fields: tuple[int, bytes | int]) -> bytes:
+    result = bytearray()
+    for number, value in fields:
+        if isinstance(value, bytes):
+            result += _varint(number << 3 | 2) + _varint(len(value)) + value
+        else:
+            result += _varint(number << 3) + _varint(value)
+    return bytes(result)
+
+
+def _proto_fields(message: bytes) -> dict:
+    cursor = 0
+
+    def varint():
+        nonlocal cursor
+        result = 0
+        for shift in range(0, 70, 7):
+            if cursor >= len(message):
+                break
+            digit = message[cursor]
+            cursor += 1
+            result |= (digit & 127) << shift
+            if digit < 128:
+                return result
+        raise ValueError("invalid gRPC probe protobuf varint")
+
+    fields = {}
+    while cursor < len(message):
+        key = varint()
+        number, wire = key >> 3, key & 7
+        if not number or wire not in (0, 1, 2, 5):
+            raise ValueError("unexpected gRPC probe protobuf field")
+        if wire == 0:
+            value = varint()
+        else:
+            size = varint() if wire == 2 else (8 if wire == 1 else 4)
+            if cursor + size > len(message):
+                raise ValueError("truncated gRPC probe protobuf field")
+            value = message[cursor:cursor + size]
+            cursor += size
+        fields.setdefault(number, []).append(value)
+    return fields
+
+
+class _GrpcStdioProbe:
+    def __init__(self, process):
+        self.process = process
+        self.buffers = {}
+        self.stream = -1
+
+    @staticmethod
+    def frame(kind, flags, stream, payload=b""):
+        return len(payload).to_bytes(3, "big") + bytes((kind, flags)) + struct.pack(">I", stream) + payload
+
+    async def request(self, method, message):
+        self.stream += 2
+        stream = self.stream
+        path = b"/codex.code_mode.v1.CodeModeHost/" + method
+        headers = b"".join(
+            b"\x00" + bytes((len(name),)) + name + bytes((len(value),)) + value
+            for name, value in (
+                (b":method", b"POST"), (b":scheme", b"http"), (b":path", path),
+                (b":authority", b"localhost"), (b"te", b"trailers"), (b"content-type", b"application/grpc"),
+            )
+        )
+        self.buffers[stream] = bytearray()
+        self.process.stdin.write(self.frame(1, 4, stream, headers))
+        self.process.stdin.write(self.frame(0, 1, stream, b"\x00" + struct.pack(">I", len(message)) + message))
+        await self.process.stdin.drain()
+        return stream
+
+    async def next_message(self, stream):
+        buffer = self.buffers[stream]
+        for _frame in range(128):
+            if len(buffer) >= 5:
+                length = int.from_bytes(buffer[1:5], "big")
+                if buffer[0] or length > 65536:
+                    raise ValueError("invalid gRPC probe message")
+                if len(buffer) >= length + 5:
+                    payload = bytes(buffer[5:length + 5])
+                    del buffer[:length + 5]
+                    return _proto_fields(payload)
+            header = await self.process.stdout.readexactly(9)
+            length = int.from_bytes(header[:3], "big")
+            kind, flags = header[3:5]
+            incoming = int.from_bytes(header[5:9], "big") & 0x7fffffff
+            if length > 65536:
+                raise ValueError("oversized gRPC probe HTTP/2 frame")
+            payload = await self.process.stdout.readexactly(length)
+            if kind == 4 and not flags & 1:
+                self.process.stdin.write(self.frame(4, 1, 0))
+                await self.process.stdin.drain()
+            elif kind == 6 and not flags & 1:
+                self.process.stdin.write(self.frame(6, 1, 0, payload))
+                await self.process.stdin.drain()
+            elif kind == 7 or (kind == 3 and incoming == stream):
+                raise ValueError("code-mode gRPC probe stream reset")
+            elif kind == 0 and incoming in self.buffers:
+                if flags & 8 or len(self.buffers[incoming]) + length > 65541:
+                    raise ValueError("unexpected code-mode gRPC DATA frame")
+                self.buffers[incoming].extend(payload)
+        raise ValueError("code-mode gRPC probe returned too many frames")
+
+
+async def grpc_host_probe(host: Path, environment: dict[str, str]) -> None:
+    process = await asyncio.create_subprocess_exec(
+        str(host), "--listen", "grpc+stdio://", stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=environment,
+    )
+    try:
+        client = _GrpcStdioProbe(process)
+        process.stdin.write(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + client.frame(4, 0, 0))
+        session = await client.request(b"OpenSession", b"")
+        opened = _proto_fields((await client.next_message(session))[1][0])
+        sid = opened[1][0]
+        if not sid:
+            raise ValueError("empty code-mode gRPC session ID")
+        subscription = await client.request(b"SubscribeToToolCalls", _proto((1, sid), (4, 1)))
+        if 11 not in await client.next_message(subscription):
+            raise ValueError("code-mode gRPC tool subscription did not start")
+        nonce = b"yinshi-runtime-tool-probe"
+        tool_name = _proto((1, b"runtime_probe"))
+        tool = _proto(
+            (1, b"runtime_probe"), (2, tool_name), (4, 1),
+            (5, b'{"type":"object","properties":{"nonce":{"type":"string"}},"required":["nonce"]}'),
+        )
+        source = b'text(6*7); text((await tools.runtime_probe({nonce:"' + nonce + b'"})).value);'
+        execution = await client.request(b"Execute", _proto(
+            (1, sid), (2, b"runtime-smoke"), (3, b"offline-smoke"), (4, source),
+            (5, tool), (6, 8000), (7, 100),
+        ))
+        if 1 not in await client.next_message(execution):
+            raise ValueError("code-mode gRPC execution did not start")
+        callback = await client.next_message(subscription)
+        while 11 in callback:
+            callback = await client.next_message(subscription)
+        if (callback[1] != [sid] or callback[2] != [b"runtime-smoke"]
+                or _proto_fields(callback[6][0]).get(1) != [b"runtime_probe"]
+                or json.loads(callback[8][0]) != {"nonce": nonce.decode()}):
+            raise ValueError("unexpected code-mode gRPC tool callback")
+        completion = await client.request(b"CompleteToolCall", _proto(
+            (1, sid), (2, callback[4][0]), (3, _proto((1, json.dumps({"value": nonce.decode()}).encode()))),
+        ))
+        await client.next_message(completion)
+        outcome = _proto_fields((await client.next_message(execution))[2][0])
+        texts = [_proto_fields(_proto_fields(item)[1][0])[1][0] for item in outcome.get(2, [])]
+        if 5 not in outcome or _proto_fields(outcome[5][0]).get(1) or texts != [b"42", nonce]:
+            raise ValueError("code-mode gRPC JavaScript/tool roundtrip failed")
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 def check_package(root: Path, expected_version: str | None = None, *, probe: bool = True, hashes: bool = True) -> dict:
     root = root.resolve()
     manifest, required = package_layout(root, expected_version)
@@ -137,7 +299,11 @@ def check_package(root: Path, expected_version: str | None = None, *, probe: boo
             version = subprocess.check_output([str(required["cli"]), "--version"], env=environment, stderr=subprocess.PIPE, text=True, timeout=10).strip().split()[-1]
             if version != manifest["version"]:
                 raise ValueError("CLI binary version differs from its package manifest")
-            asyncio.run(asyncio.wait_for(host_probe(required["code_mode_host"], environment), 15))
+            host = required["code_mode_host"]
+            help_result = subprocess.run([str(host), "--help"], env=environment, timeout=5,
+                                         stdin=subprocess.DEVNULL, capture_output=True)
+            validator = grpc_host_probe if b"[default: grpc+stdio://]" in help_result.stdout else host_probe
+            asyncio.run(asyncio.wait_for(validator(host, environment), 15))
     return {"status": "PASS", "version": manifest["version"], "target": manifest["target"], "offline_tool_roundtrip": probe, "files": fingerprint(root) if hashes else {}}
 
 

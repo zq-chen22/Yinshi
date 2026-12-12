@@ -26,6 +26,9 @@ class Choice:
 
 
 def label(model: str, fallback: str = "") -> str:
+    match = re.fullmatch(r"gemini-([0-9.]+)-([a-z]+)", model)
+    if match:
+        return f"Gemini {match[1]} {match[2].capitalize()}"
     match = re.fullmatch(r"gpt-([0-9.]+)-([a-z]+)", model)
     if match:
         return f"GPT-{match[1]} {match[2].capitalize()}"
@@ -44,18 +47,20 @@ def group_style(group):
         return "Codex", "blue", "🟦"
     if group == "c":
         return "C 组 · Claude", "purple", "🟪"
+    if group == "b":
+        return "B 组 · Gemini", "green", "🟩"
     palette = [("green", "🟩"), ("orange", "🟧"), ("red", "🟥"), ("yellow", "🟨")]
     color, dot = palette[hashlib.sha256(group.encode()).digest()[0] % len(palette)]
     return group.upper() + " 组", color, dot
 
 
-def ordered(choices, favorites, current):
+def ordered(choices, favorites, current, *, hot=HOT):
     by_key = {c.key: c for c in choices}
     head = []
     for key in [*favorites[:4], current, *favorites[4:], *by_key]:
         if key in by_key and key not in head:
             head.append(key)
-        if len(head) == HOT:
+        if len(head) == hot:
             break
     return [by_key[k] for k in head], [v for k, v in by_key.items() if k not in head]
 
@@ -76,8 +81,8 @@ def button(title, *, model=None, group=None, page=None, selected=False):
     return item
 
 
-def model_card(choices, favorites, current, page=0, notes=()):
-    common, rest = ordered(choices, favorites, current)
+def model_card(choices, favorites, current, page=0, notes=(), *, hot=HOT):
+    common, rest = ordered(choices, favorites, current, hot=hot)
     pages = (len(rest) + PAGE - 1) // PAGE
     page = max(0, min(page, pages))
     group, model = current

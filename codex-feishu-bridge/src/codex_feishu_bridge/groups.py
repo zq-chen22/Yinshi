@@ -20,17 +20,24 @@ C_GROUP = {
     "default": ModelProfile("claude-opus-5-5", "medium"),
     "advanced": ModelProfile("claude-fable-5-2", "high"),
 }
+B_GROUP = {
+    "default": ModelProfile("gemini-4-neon", "high"),
+    "advanced": ModelProfile("gemini-4-carbon", "high"),
+}
 SECRET = re.compile(
-    r"(?i)\b(?:sk-[\w-]{8,}|(?:gh[pousr]_|github_pat_|AKIA)[a-z0-9_]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)|-----BEGIN [^-]*PRIVATE KEY"
+    r"(?i)\b(?:sk-[\w-]{8,}|(?:gh[pousr]_|github_pat_|AKIA)[a-z0-9_]{12,}|AIza[\w-]{24,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)|-----BEGIN [^-]*PRIVATE KEY"
 )
 
 
-def registry(definitions: dict) -> dict[str, dict[str, ModelProfile]]:
+def registry(definitions: dict, *, gemini_enabled: bool = False) -> dict[str, dict[str, ModelProfile]]:
     result = {"c": C_GROUP}
+    if gemini_enabled:
+        result["b"] = B_GROUP
     for key, values in definitions.items():
         key = key.casefold()
         if not re.fullmatch("[a-z][a-z0-9]{0,9}", key) or key in {
             "c",
+            "b",
             "codex",
             "all",
             "others",
@@ -60,7 +67,9 @@ def rules(ctx: dict, groups: list[str]) -> str:
     )
     return (
         f"因时飞书桥规则：{FORMULA_RULE} 当前主组 {ctx['group']}，逻辑档位 {ctx['level']}。"
-        f"本对话允许的模型组：{', '.join(groups)}（c 即 CC/Claude Code）。"
+        f"本对话允许的模型组：{', '.join(groups)}（c 即 CC/Claude Code"
+        + ("，b 即 Gemini" if "b" in groups else "")
+        + "）。"
         f"本主题共用日志 {ctx['log']}；遵守授权工作目录的 AGENTS.md、CLAUDE.md（如有）。{history}作答时给出实际变更、验证、产物、风险/下一步，"
         "桥在最终发送前替每位参与者串行追加记录，请勿并发改写该日志。"
         "仅当本轮用户本人明确要求其他组回答、双方一起答、交叉印证或高级交叉验证时，"

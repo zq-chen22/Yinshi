@@ -1,6 +1,15 @@
 # 复制到 ~/.config/codex-feishu-bridge/config.toml 后再修改。
 # App Secret 不得写入本文件；只填写对应的环境变量名。
 
+[weekly_fallback]
+# 仅在已配对管理员发送纯文本、官方 CLI 明确确认周额度阻断时可选。
+# 启用即允许选定的群使用单独计费的 4Router；本地上限按轮次，不是金额。
+# all_chats=true 覆盖本机现有和新建绑定群；此时 chat_ids 必须为空。
+enabled = false
+all_chats = false
+chat_ids = []
+max_turns_per_week = 3
+
 [bridge]
 # Public defaults hide paths; an owner-only deployment may opt in.
 show_workspace_path = false
@@ -92,3 +101,12 @@ pairing_code_ttl_seconds = 900
 # 只服务于本机的飞书自建应用。
 app_id = ""
 app_secret_env = "FEISHU_CONVERSATION_APP_SECRET" # pragma: allowlist secret
+
+[gemini]
+enabled = false
+base_url = "https://penguinapi.org"
+workspace_tools = false
+tool_protocol = "native"
+agy_bin = ""
+agy_sha256 = ""
+agy_commands = []

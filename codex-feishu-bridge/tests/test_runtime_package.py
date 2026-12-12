@@ -4,6 +4,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -59,6 +60,24 @@ def test_complete_package_executes_offline_js_and_nested_tool(package: Path):
     result = runtime.check_package(package, "0.164.0")
     assert result["offline_tool_roundtrip"]
     assert len(result["files"]) == 5
+
+
+def test_grpc_wire_codec_rejects_truncation():
+    expected = {1: [b"nested", b"message"], 4: [150]}
+    packet = runtime._proto((1, b"nested"), (1, b"message"), (4, 150))
+    assert runtime._proto_fields(packet) == expected
+    with pytest.raises(ValueError, match="truncated"):
+        runtime._proto_fields(b"\x0a\x04x")
+    with pytest.raises(ValueError, match="varint"):
+        runtime._proto_fields(packet[:-1])
+
+
+def test_official_grpc_runtime_executes_offline_js_and_nested_tool():
+    configured = os.environ.get("YINSHI_TEST_CODEX_GRPC_PACKAGE")
+    if not configured:
+        pytest.skip("Set YINSHI_TEST_CODEX_GRPC_PACKAGE to the verified official package")
+    result = runtime.check_package(Path(configured), "0.177.3")
+    assert result["offline_tool_roundtrip"]
 
 
 def test_original_main_binary_plus_synthetic_manifest_is_rejected(package: Path):

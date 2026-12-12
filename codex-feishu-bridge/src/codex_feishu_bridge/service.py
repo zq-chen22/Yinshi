@@ -17,6 +17,7 @@ from .account_status import AccountQuotaStatus
 from .group_service import GroupService
 from .picker_service import ModelPickerService
 from .claude_runner import content_blocks
+from .gemini_runner import GEMINI_EFFORTS, GEMINI_PREFIX
 from .artifacts import ArtifactBroker
 from .codex_client import (
     CodexAppServer,
@@ -51,9 +52,11 @@ from .model_profiles import (
 from .privacy import log_ref as _log_ref
 from .privacy import redact_log
 from .visual_proxy import build_codex_hook_config
+from .weekly_fallback import LABEL as BACKUP_LABEL, PREFIX as BACKUP_PREFIX, WeeklyFallbackService
 
 LOG = logging.getLogger(__name__)
 SUPPORTED_SETTINGS_CLI_VERSION = "0.160.0"
+TESTED_SETTINGS_CLI_VERSIONS = frozenset({SUPPORTED_SETTINGS_CLI_VERSION, "0.170.0", "0.177.3"})
 RUNTIME_MODEL_DEFAULT = "__model_default__"
 RUNTIME_SERVICE_TIER_OFF = "__off__"
 PAIR_RE = re.compile(r"^(?:配对|pair)\s+([A-Z2-9-]{8,20})$", re.IGNORECASE)
@@ -88,7 +91,7 @@ def generate_pairing_code(db: BridgeDB, ttl_seconds: int) -> tuple[str, int]:
     return code, expires_at
 
 
-class BridgeService(ModelPickerService, GroupService):
+class BridgeService(ModelPickerService, GroupService, WeeklyFallbackService):
     def __init__(
         self,
         config: BridgeConfig,
@@ -101,6 +104,7 @@ class BridgeService(ModelPickerService, GroupService):
         self.codex = codex
         self.gateway = gateway
         self._init_groups()
+        self._init_weekly_fallback()
         self._account_quota = AccountQuotaStatus(
             lambda: self.codex.read_rate_limits(), timezone_name=config.daily_stats.timezone
         )
@@ -616,6 +620,7 @@ class BridgeService(ModelPickerService, GroupService):
             if self._stop.is_set():
                 return
             self._codex_online = False
+            self._weekly_quota.invalidate()
             await self._notify_admin(
                 "⚠️ Codex App Server 连接意外关闭，桥接器正在本机自动重启并核对活动任务。"
             )
@@ -633,7 +638,7 @@ class BridgeService(ModelPickerService, GroupService):
             if self._stop.is_set():
                 return
             for active in list(self._active_by_turn.values()):
-                if active.turn_id.startswith("cc:"):
+                if active.turn_id.startswith(("cc:", GEMINI_PREFIX, BACKUP_PREFIX)):
                     continue
                 try:
                     turn = await self._find_turn_summary(active.thread_id, active.turn_id)
@@ -650,7 +655,10 @@ class BridgeService(ModelPickerService, GroupService):
 
     async def _recover_turn_jobs(self, *, startup: bool = False) -> None:
         for job in self.db.list_recoverable_turn_jobs():
-            if job.turn_id.startswith("cc:"):
+            if job.turn_id.startswith(BACKUP_PREFIX):
+                await self._recover_weekly_fallback(job)
+                continue
+            if job.turn_id.startswith(("cc:", GEMINI_PREFIX)):
                 await self._recover_claude(job)
                 continue
             if not self._codex_online:
@@ -808,7 +816,7 @@ class BridgeService(ModelPickerService, GroupService):
         """Recover a terminal event lost while the App Server stayed connected."""
 
         turn_id = active.turn_id
-        if turn_id.startswith("cc:") or turn_id in self._consult_tasks:
+        if turn_id.startswith(("cc:", GEMINI_PREFIX, BACKUP_PREFIX)) or turn_id in self._consult_tasks:
             return
         if turn_id in self._auditing_turns:
             return
@@ -1033,7 +1041,7 @@ class BridgeService(ModelPickerService, GroupService):
             self._enqueue_outbound_result(
                 app_role=message.app_role,
                 chat_id=message.chat_id,
-                text=f"📎 已暂存 {count} 个附件；请继续发送文字要求，我会一并交给 Codex。",
+                text=f"📎 已暂存 {count} 个附件；请继续发送文字要求，我会按当前主组的附件能力处理。",
                 base_key=f"attachment-held:{message.message_id}",
                 thread_id=None,
                 turn_id=None,
@@ -1776,6 +1784,15 @@ class BridgeService(ModelPickerService, GroupService):
         thread_id: str | None,
     ) -> None:
         message = item.message
+        if active and active.turn_id.startswith(BACKUP_PREFIX):
+            self.db.complete_incoming(message.message_id)
+            await self.gateway.send_text(
+                message.app_role, message.chat_id,
+                "当前任务使用 4Router 备用渠道，不支持中途追加。请直接发新消息，它会进入原群队列。",
+                idempotency_key=f"append-backup:{message.message_id}",
+                reply_to_message_id=message.message_id,
+            )
+            return
         if not active:
             self._clear_append_target(message.app_role, message.chat_id)
             self.db.complete_incoming(message.message_id)
@@ -1939,7 +1956,7 @@ class BridgeService(ModelPickerService, GroupService):
 
     async def _try_model_profile_command(self, item: InboxItem) -> bool:
         message = item.message
-        parsed = profile_command(message.text.strip(), tuple(self.groups))
+        parsed = profile_command(message.text.strip(), tuple(dict.fromkeys((*self.groups, "b"))))
         if parsed is None:
             return False
         command, argument = parsed
@@ -1972,14 +1989,18 @@ class BridgeService(ModelPickerService, GroupService):
                     raise ValueError("全局档位设置和全部切换仅允许已配对的桥管理员操作。")
                 if "组" in command:
                     group = command.removeprefix("全部").split("组",1)[0].casefold()
-                    if not self.claude.available():
-                        raise ValueError("此机尚无可用 Claude 客户端或本机私有令牌；未切换。")
+                    if group not in self.groups or not self._group_backend(group).available():
+                        raise ValueError(f"{group.upper()} 组未启用或没有可用的本机凭据；未切换。")
                     level = "default" if command.endswith("默认") else "advanced"
                     scopes = ([entry.thread_id for entry in self.db.list_bindings() if entry.active and entry.chat_id]+["admin"]
                               if global_command else [scope])
                     chosen = self.groups[group][level]
+                    if group == "b":
+                        models, note = await self._picker_source(group)
+                        if chosen.model not in models:
+                            raise ValueError((note or f"B 组目录未列出 {chosen.model}。") + " 未切换。")
                     reply = f"已保存 {command}：{chosen.model} / {chosen.effort}；{len(scopes)} 个对话设置，下一项任务生效。未打断在途任务。"
-                    changes = [(s,k,v) for s in scopes for k,v in (("model_group",group),("group_level",level),("group_model",""))]
+                    changes = [(s,k,v) for s in scopes for k,v in (("model_group",group),("group_level",level),("group_model",""),("group_effort",""))]
                     self.db.set_runtime_configs([*changes,("model_profile_commands",message.message_id,reply)],message_id=message.message_id)
                     await self.gateway.send_text(message.app_role,message.chat_id,reply,idempotency_key=f"model-profile:{message.message_id}",reply_to_message_id=message.message_id)
                     self.db.complete_incoming(message.message_id)
@@ -2038,6 +2059,18 @@ class BridgeService(ModelPickerService, GroupService):
         self.db.complete_incoming(message.message_id)
         return True
 
+    def _gemini_effort_command(self, message, scope, argument):
+        preset = self._claude_profile(scope)
+        levels = GEMINI_EFFORTS[preset.model]
+        choices = " / ".join(level for level in ("low", "medium", "high", "xhigh") if level in levels)
+        if not argument:
+            return f"B 组 {preset.model} 当前 {preset.effort}；可选：{choices} / default。"
+        value = {"低": "low", "中": "medium", "高": "high", "极高": "xhigh", "默认": "default"}.get(argument, argument.casefold())
+        if value != "default" and value not in levels:
+            return f"B 组 {preset.model} 不支持此强度；可选：{choices} / default。未修改。"
+        self.db.set_runtime_config(scope, "group_effort", "" if value == "default" else value, message_id=message.message_id)
+        return f"B 组推理已设为 {self._claude_profile(scope).effort}；下一项任务生效。"
+
     async def _try_runtime_command(self, item: InboxItem) -> bool:
         message = item.message
         text = message.text.strip()
@@ -2069,9 +2102,16 @@ class BridgeService(ModelPickerService, GroupService):
         scope = binding.thread_id if binding else "admin"
         argument = argument.strip()
         card: dict[str, Any] | None = None
-        if self._group(scope) != "codex" and kind not in {"配置记录","设置记录","帮助"}:
-            reply = ("当前主模型："+self._group_description(scope)+"。独立走 Claude Code / 4Router。"
-                     "发送 模型档位 查询；发送 默认 或 高级 切回 Codex。未修改权限或 Codex 配置。")
+        group = self._group(scope)
+        if group != "codex" and kind not in {"配置记录", "设置记录", "帮助"} and not (
+            group == "b" and kind == "权限"
+        ):
+            if group == "b" and kind == "推理" and group in self.groups:
+                reply = self._gemini_effort_command(message, scope, argument)
+            else:
+                channel = "Gemini / Penguin" if group == "b" else "Claude Code / 4Router"
+                reply = (f"当前主模型：{self._group_description(scope)}，使用 {channel}。"
+                         "发送 /status 查询，发送 默认 或 高级 切回 Codex；此命令未修改配置。")
             await self.gateway.send_text(message.app_role,message.chat_id,reply,idempotency_key=f"group-status:{message.message_id}",reply_to_message_id=message.message_id)
             self.db.complete_incoming(message.message_id)
             return True
@@ -2093,7 +2133,7 @@ class BridgeService(ModelPickerService, GroupService):
             self.db.complete_incoming(message.message_id)
             return True
 
-        if command.startswith("/") and self._runtime_compatibility_error and kind != "状态":
+        if command.startswith("/") and self._runtime_compatibility_error and kind != "状态" and group == "codex":
             reply = (
                 "⛔ Codex CLI 设置兼容门禁已触发，未写入任何设置。\n"
                 f"{self._runtime_compatibility_error}\n"
@@ -2231,10 +2271,19 @@ class BridgeService(ModelPickerService, GroupService):
                 "readonly": ("on-request", "read-only"),
                 "read-only": ("on-request", "read-only"),
             }
-            if not argument:
+            if group == "b" and argument and (
+                not self._owner(message.app_role)
+                or message.sender_open_id != self._owner(message.app_role)
+            ):
+                reply = "B 组权限预设仅允许已配对的桥管理员修改。"
+            elif not argument:
                 card = _permissions_picker_card(
                     self._runtime_settings(scope),
-                    allow_full_access=self.config.allow_remote_full_access,
+                    allow_full_access=self.config.allow_remote_full_access and (
+                        group != "b" or (
+                            bool(self._owner(message.app_role)) and message.sender_open_id == self._owner(message.app_role)
+                        )
+                    ),
                 )
                 reply = ""
             elif argument.lower() not in aliases:
@@ -2268,6 +2317,8 @@ class BridgeService(ModelPickerService, GroupService):
                         "yolo": "Full Access",
                     }.get(argument.lower(), argument)
                     reply = f"权限已设为 `{label}`。" + ("" if applied else " 当前任务结束后生效。")
+                    if group == "b":
+                        reply += " B 组始终受独立沙箱约束；实际工具能力见 /status。"
 
         if card:
             await self.gateway.send_card(
@@ -2480,7 +2531,7 @@ class BridgeService(ModelPickerService, GroupService):
             self.db.set_setting("codex_cli_version_seen", version)
         locally_verified = self.db.get_setting("codex_settings_verified_version", "") or ""
         version_needs_upgrade = bool(
-            version and version not in {SUPPORTED_SETTINGS_CLI_VERSION, locally_verified}
+            version and version not in TESTED_SETTINGS_CLI_VERSIONS and version != locally_verified
         )
         if version_needs_upgrade and not allow_version_upgrade:
             self._runtime_compatibility_error = (
@@ -2656,7 +2707,11 @@ class BridgeService(ModelPickerService, GroupService):
         queue_on_terminal: bool = True,
     ) -> bool:
         message = item.message
-        if active.turn_id.startswith("cc:"):
+        if active.turn_id.startswith(BACKUP_PREFIX):
+            if queue_on_terminal and (binding := self.db.get_binding_by_chat(message.chat_id)):
+                await self._queue_thread_message(item, binding)
+            return False
+        if active.turn_id.startswith(("cc:", GEMINI_PREFIX)):
             inputs = await self.artifacts.prepare_inputs(message)
             orig = self.db.turn_job_message_id(active.turn_id)
             if orig:
@@ -2665,14 +2720,15 @@ class BridgeService(ModelPickerService, GroupService):
                 inputs.append({"type":"text","text":f"追加信息仍属于同一任务。最终交付目录为 {original_outbox}"})
             blocks = content_blocks(inputs,self.config.visual_proxy_dir)
             mounts = [self.artifacts._validate_staged(Path(a.local_path)) for a in message.attachments if a.kind!="image" and a.local_path]
-            run = self.claude.running.get(active.turn_id)
+            run = self._backend_for_turn(active.turn_id).running.get(active.turn_id)
+            engine = self._execution_label(active.turn_id)
             if run and self.db.mark_incoming_dispatching(message.message_id):
                 if run.steer(blocks,mounts):
                     self.db.complete_incoming(message.message_id)
                     if acknowledge:
-                        await self.gateway.send_text(message.app_role,message.chat_id,"↪️ 已请求立即引导当前 Claude 任务：停止旧生成，在同一会话处理补充。",idempotency_key=f"steered:{message.message_id}",reply_to_message_id=message.message_id)
+                        await self.gateway.send_text(message.app_role,message.chat_id,f"↪️ 已请求引导当前 {engine} 任务，在同一会话处理补充。",idempotency_key=f"steered:{message.message_id}",reply_to_message_id=message.message_id)
                     return True
-                self.db.fail_incoming(message.message_id,"Claude 已结束，重新排队",retry_after_seconds=0)
+                self.db.fail_incoming(message.message_id,f"{engine} 已结束，重新排队",retry_after_seconds=0)
             elif not run and queue_on_terminal:
                 binding=self.db.get_binding_by_chat(message.chat_id)
                 if binding and message.chat_type!="p2p": await self._queue_thread_message(item,binding)
@@ -2836,6 +2892,8 @@ class BridgeService(ModelPickerService, GroupService):
             return
         try:
             runtime = self._runtime_settings(thread_id)
+            if await self._try_weekly_fallback(thread_id, job, runtime):
+                return
             selected = self._question_model(job, thread_id, runtime)
             inputs = await self.artifacts.prepare_inputs(message)
             _, inputs = self._question_inputs(job, thread_id, inputs, selected=selected)
@@ -3365,7 +3423,7 @@ class BridgeService(ModelPickerService, GroupService):
                 try:
                     patched = await self._patch_active_progress(
                         active,
-                        progress_card(("Claude" if active.turn_id.startswith("cc:") else "Codex")+" 执行中", rendered),
+                        progress_card(self._execution_label(active.turn_id) + " 执行中", rendered),
                         terminal=False,
                     )
                     if patched:
@@ -3460,6 +3518,8 @@ class BridgeService(ModelPickerService, GroupService):
 
     async def _on_codex_notification(self, message: dict[str, Any]) -> None:
         method = str(message.get("method") or "")
+        if method in {"account/updated", "account/rateLimits/updated"}:
+            self._weekly_quota.invalidate()
         if method == "account/updated":
             self._account_quota.invalidate()
             return
@@ -3657,6 +3717,14 @@ class BridgeService(ModelPickerService, GroupService):
         elif method == "turn/completed":
             await self._notification_final(active, turn_raw)
 
+    @staticmethod
+    def _execution_label(turn_id: str) -> str:
+        if turn_id.startswith(BACKUP_PREFIX):
+            return BACKUP_LABEL
+        if turn_id.startswith(GEMINI_PREFIX):
+            return "Gemini"
+        return "Claude" if turn_id.startswith("cc:") else "Codex"
+
     async def _notification_final(self, active: ActiveTurn, turn: dict[str, Any]) -> None:
         _, final = extract_agent_messages(turn)
         value = final[-1] if final else active.final_text
@@ -3679,7 +3747,7 @@ class BridgeService(ModelPickerService, GroupService):
             elif not active.final_text and commentary:
                 active.final_text = commentary[-1]
             status = str(turn.get("status") or "completed")
-            label = "Claude" if active.turn_id.startswith("cc:") else "Codex"
+            label = self._execution_label(active.turn_id)
             if not active.final_text:
                 error = turn.get("error") or {}
                 active.final_text = f"{label} 执行状态：{status}。" + (
@@ -3733,7 +3801,7 @@ class BridgeService(ModelPickerService, GroupService):
                 for path in self.artifacts.outgoing_paths(active.final_text)
                 if not delegated and path not in generated_paths
             ]
-            if label == "Claude":
+            if label != "Codex":
                 mid = self.db.turn_job_message_id(active.turn_id) or ""
                 owned = self.config.outbox_dir / hashlib.sha256(mid.encode()).hexdigest()[:20]
                 automatic_paths = [p for p in automatic_paths if p.resolve().is_relative_to(owned.resolve())]
@@ -3747,7 +3815,7 @@ class BridgeService(ModelPickerService, GroupService):
                 artifact_paths=[*generated_paths, *automatic_paths],
             )
             self.db.set_turn_job_state(active.turn_id, "completed")
-            if label != "Claude" and (
+            if label == "Codex" and (
                 active.app_role == "admin"
                 or self.db.get_setting(f"exclude_thread:{active.thread_id}", "") == "1"
             ):
@@ -4226,7 +4294,7 @@ class BridgeService(ModelPickerService, GroupService):
                             app_role=active.app_role,
                             chat_id=active.chat_id,
                             text=(
-                                "⚠️ “停止任务”已连续 5 次无法送达 Codex。"
+                                f"⚠️ “停止任务”已连续 5 次无法送达 {self._execution_label(active.turn_id)}。"
                                 "当前任务可能仍在执行，请查看最新进度后再次发送“停止任务”。"
                             ),
                             base_key=f"deferred-stop-failed:{active.turn_id}",

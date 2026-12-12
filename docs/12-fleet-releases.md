@@ -15,6 +15,14 @@
 构建和暂存均校验完整官方runtime、代码宿主及资源，并执行不调用模型的JavaScript与嵌套工具往返；
 主二进制加手写manifest不能通过。暂存完成仍不等于服务已加载，必须排空后再核进程与status回复。
 
+Codex CLI 0.177.3 的代码宿主默认使用 gRPC stdio；旧版仍走原生长度前缀协议。
+两种门禁均要求真实工具回调和结果回读，不能用版本号或模型目录代替；
+不改变其它节点的固定版本、凭据和现有模型档位。
+
+如 CLI 升级涉及 SQLite schema 迁移，可在本机发布请求用 `codex_sqlite_home`
+指向桥状态目录内预先准备的私有 SQLite 目录。新服务及辅助任务使用该目录，
+回退恢复旧服务原有环境；不迁移登录文件，也不替换飞书桥的消息数据库。
+
 唯一源码仓库为 `https://github.com/zq-chen22/Yinshi`。不要再从独立旧仓库部署，
 也不要在正在运行的 source 或 site-packages 中修改代码。正式运行包必须来自
 不可变 release tag，并记录完整 Git SHA、桥版本和 Codex CLI 版本。

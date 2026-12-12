@@ -63,7 +63,8 @@ def test_release_channel_keeps_verified_cli_version() -> None:
                 for name in ("stable", "candidate")]
     import tomllib
     from codex_feishu_bridge import __version__
+    from codex_feishu_bridge.service import TESTED_SETTINGS_CLI_VERSIONS
     package = tomllib.loads((root / "codex-feishu-bridge/pyproject.toml").read_text())["project"]
     assert package["version"] == __version__
     matching = [spec for spec in channels if spec["bridge_version"] == __version__]
-    assert matching and all(spec["codex_version"] == "0.170.0" for spec in matching)
+    assert matching and all(spec["codex_version"] in TESTED_SETTINGS_CLI_VERSIONS for spec in matching)

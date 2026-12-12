@@ -69,7 +69,8 @@ def update_bridge_config(path: Path, values: dict) -> None:
     os.replace(temporary, path)
 
 
-async def verify_catalog(codex_bin: str, policy: dict, *, profile_mode: bool = False) -> dict:
+async def verify_catalog(codex_bin: str, policy: dict, *, profile_mode: bool = False,
+                         sqlite_home: Path | None = None) -> dict:
     # The node may need a local proxy that is configured on its main unit.
     # Reuse it in memory only; do not log, persist, or transfer its values.
     names = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -77,6 +78,8 @@ async def verify_catalog(codex_bin: str, policy: dict, *, profile_mode: bool = F
     raw = subprocess.check_output(["systemctl", "--user", "show", UNIT, "-p", "Environment", "--value"], text=True)
     env = {key: value for item in shlex.split(raw) if "=" in item
            for key, value in [item.split("=", 1)] if key in names}
+    if sqlite_home is not None:
+        env["CODEX_SQLITE_HOME"] = str(sqlite_home)
     async with CodexAppServer(codex_bin, request_timeout=45, env=env) as client:
         models = await client.list_models()
         for index, (name, effort) in enumerate([(policy["model"], policy["effort"]),
@@ -161,7 +164,16 @@ def wait_loaded_release(root: Path, timeout: float = 90) -> None:
     raise RuntimeError("new bridge did not become healthy")
 
 
-def auxiliary_dropins(root: Path) -> dict[Path, str]:
+def _sqlite_environment(home: Path | None) -> str:
+    if home is None:
+        return ""
+    if (not home.is_absolute() or not home.resolve().is_relative_to(STATE.resolve())
+            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(home))):
+        raise ValueError("Codex SQLite directory must be private to this bridge")
+    return f'Environment="CODEX_SQLITE_HOME={home}"\n'
+
+
+def auxiliary_dropins(root: Path, *, sqlite_home: Path | None = None) -> dict[Path, str]:
     """Point installed auxiliary jobs at the same release; keep their timers/env."""
     units = Path.home() / ".config/systemd/user"
     commands = {
@@ -170,21 +182,22 @@ def auxiliary_dropins(root: Path) -> dict[Path, str]:
     }
     return {
         units / (name + ".d") / "50-yinshi-release.conf":
-        f'[Service]\nWorkingDirectory={root}\nExecStart=\nExecStart={command}\n'
+        f'[Service]\n{_sqlite_environment(sqlite_home)}WorkingDirectory={root}\nExecStart=\nExecStart={command}\n'
         for name, command in commands.items() if (units / name).exists()
     }
 
 
-def bridge_dropin(root: Path) -> str:
+def bridge_dropin(root: Path, *, sqlite_home: Path | None = None) -> str:
     executable = root / ".venv/bin/codex-feishu-bridge"
-    return f'[Service]\nWorkingDirectory={root}\nExecStart=\nExecStart="{executable}" --config "{CONFIG}" run\nTimeoutStopSec=21630\nKillMode=mixed\n'
+    return f'[Service]\n{_sqlite_environment(sqlite_home)}WorkingDirectory={root}\nExecStart=\nExecStart="{executable}" --config "{CONFIG}" run\nTimeoutStopSec=21630\nKillMode=mixed\n'
 
 
-def validate_units(root: Path, auxiliaries: dict[Path, str]) -> None:
+def validate_units(root: Path, auxiliaries: dict[Path, str], *, sqlite_home: Path | None = None) -> None:
     """Use the real systemd parser before stopping any existing process."""
     with tempfile.TemporaryDirectory(prefix="unit-check-", dir=STATE) as temporary:
         paths = []
-        for i, content in enumerate([bridge_dropin(root), *auxiliaries.values()]):
+        primary = bridge_dropin(root, sqlite_home=sqlite_home) if sqlite_home is not None else bridge_dropin(root)
+        for i, content in enumerate([primary, *auxiliaries.values()]):
             path = Path(temporary) / f"yinshi-check-{i}.service"
             path.write_text("[Unit]\nDescription=Yinshi preflight validation\n" + content)
             paths.append(str(path))
@@ -228,6 +241,12 @@ def activate(request_path: Path) -> int:
     cfg = load_config(CONFIG)
     marker = STATE / "deployment.json"
     previous = json.loads(marker.read_text()) if marker.exists() else {}
+    sqlite_target = request.get("codex_sqlite_home") or previous.get("codex_sqlite_home")
+    sqlite_home = Path(sqlite_target) if sqlite_target else None
+    if sqlite_home is not None:
+        _sqlite_environment(sqlite_home)
+        if not sqlite_home.is_dir() or sqlite_home.stat().st_uid != os.getuid() or sqlite_home.stat().st_mode & 0o077:
+            raise ValueError("Codex SQLite directory must be provisioned as a private user directory")
     if (previous.get("sha") == sha
             and previous.get("policy_revision") == request["policy_revision"]
             and current_status()["service_active"]
@@ -249,7 +268,8 @@ def activate(request_path: Path) -> int:
         expected = {"default": {"model": policy["model"], "effort": policy["effort"]}, "advanced": {"model": policy["random_model"], "effort": policy["random_effort"]}}
         if request["model_profiles"] != expected:
             raise ValueError("model-profile definitions differ from the verified catalog policy")
-    probe = asyncio.run(verify_catalog(request["codex_bin"], policy, profile_mode=bool(request.get("model_profiles"))))
+    probe = asyncio.run(verify_catalog(request["codex_bin"], policy,
+                                       profile_mode=bool(request.get("model_profiles")), sqlite_home=sqlite_home))
     if probe["cli_version"] != request["codex_version"]:
         raise ValueError("Codex version differs from the promoted release")
     if importlib.metadata.version("codex-feishu-bridge") != request["bridge_version"]:
@@ -261,8 +281,8 @@ def activate(request_path: Path) -> int:
     backup.mkdir(parents=True, exist_ok=True, mode=0o700)
     dropin = Path.home() / ".config/systemd/user" / (UNIT + ".d") / "50-yinshi-release.conf"
     original_dropin = dropin.read_text() if dropin.exists() else None
-    auxiliaries = auxiliary_dropins(release / "codex-feishu-bridge")
-    validate_units(release / "codex-feishu-bridge", auxiliaries)
+    auxiliaries = auxiliary_dropins(release / "codex-feishu-bridge", sqlite_home=sqlite_home)
+    validate_units(release / "codex-feishu-bridge", auxiliaries, sqlite_home=sqlite_home)
     original_auxiliaries = {p: p.read_text() if p.exists() else None for p in auxiliaries}
     original_config = CONFIG.read_text()
     cli_link = Path.home() / ".local/bin/codex"
@@ -304,7 +324,7 @@ def activate(request_path: Path) -> int:
             db.close()
         root = release / "codex-feishu-bridge"
         dropin.parent.mkdir(parents=True, exist_ok=True)
-        dropin.write_text(bridge_dropin(root))
+        dropin.write_text(bridge_dropin(root, sqlite_home=sqlite_home))
         dropin.chmod(0o600)
         for path, content in auxiliaries.items():
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -319,6 +339,8 @@ def activate(request_path: Path) -> int:
             temporary_cli_link.symlink_to(request["codex_bin"])
             os.replace(temporary_cli_link, cli_link)
         deployed = {k: request[k] for k in ["sha", "tag", "bridge_version", "codex_version", "policy_revision", "policy"]}
+        if sqlite_home is not None:
+            deployed["codex_sqlite_home"] = str(sqlite_home)
         deployed.update({"repository": "https://github.com/zq-chen22/Yinshi", "activated_at": int(time.time()), "release_dir": str(release), "policy_counts": policy_counts})
         atomic_json(marker, deployed)
         db = BridgeDB(updated.database_path)
