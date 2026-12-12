@@ -10,7 +10,7 @@
 | [candidate.json](../deploy/candidate.json) | 已在一台机器验证、可由其他机器按需验证的候选。用标记的 tag 和完整 SHA 复现，不跟随移动的分支。 |
 | [stable.json](../deploy/stable.json) | 生产定时发布使用的通道。发布候选源码不代表自动批准升级其他机器。 |
 
-本次候选是 `bridge-v0.4.6-rc.2`，桥 `0.4.6rc2`，配套 Codex CLI `0.170.0`。它包含独立 Claude Code 执行、C 组普通/高级口令、跨组的 `/model` 和 `/status`、按对话共享日志、经用户明确要求的跨组咨询，以及相应测试。[完整功能和使用约束](13-model-groups.md)。这次交接不移动之前的稳定标签 `bridge-v0.4.5`。
+当前候选以 [candidate.json](../deploy/candidate.json) 为准。合并后的主线保留 C 组、Antigravity B 组、周额度备用、按对话共享日志、跨组模型菜单及相应测试。0.4.6rc5 新增 Codex CLI 0.177.3 的原生设置和代码宿主校验。[完整功能和使用约束](13-model-groups.md)。交接不移动已有稳定标签或自动升级其他主机。
 
 ## 在另一台 Ubuntu 主机上取得并验证同一份源码
 
@@ -23,13 +23,13 @@ git fetch origin --tags
 python3 codex-feishu-bridge/scripts/verify-release-ref.py --channel candidate
 ```
 
-核对输出的 tag、完整 SHA、桥和 CLI 版本。此次候选的完整 SHA 是 `eba74e5240e2e3f687ca39b9d3846d8e201ee699`。校验失败即停止，不要覆盖本地 tag。已有独立开发副本的主机先确认 origin、保护未提交改动，再获取最新代码；不要为了同步而清理旧目录。
+核对输出的 tag、完整 SHA、桥和 CLI 版本与 candidate.json 一致。校验失败即停止，不要覆盖本地 tag。已有独立开发副本的主机先确认 origin、保护未提交改动，再获取最新代码；不要为了同步而清理旧目录。
 
 如要验证候选原样而不是工作中的 main，在上面的新副本内执行：
 
 ```bash
-git worktree add --detach ../Yinshi-rc2-review refs/tags/bridge-v0.4.6-rc.2
-cd ../Yinshi-rc2-review/codex-feishu-bridge
+git worktree add --detach ../Yinshi-rc5-review refs/tags/bridge-v0.4.6-rc.5
+cd ../Yinshi-rc5-review/codex-feishu-bridge
 python3.12 -m venv .venv
 .venv/bin/python -m pip install '.[test]'
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 .venv/bin/python -m pytest -p pytest_asyncio.plugin -q
